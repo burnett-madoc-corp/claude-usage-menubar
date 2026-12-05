@@ -64,6 +64,11 @@ and load from `~/.claude/skills`. Reach for them before inventing a process:
 `raise-pr` (PR grammar, merge safety), `create-plan`, `ci-minute-optimizer`
 (runner choice, rulesets), `e2e-ship-and-deploy`.
 
+For charts, diagrams, presentations, documents, reports and interfaces, read
+the [shared visual palette](https://github.com/burnett-madoc-corp/Claude-skills/blob/main/docs/visual-palette.md)
+before choosing colors. In a local Claude-skills checkout the source is
+`docs/visual-palette.md`. Follow explicit project, client or publication brand requirements.
+
 **Durable plans do not live in this repo.** A plan spanning more than one
 session or more than one repository belongs in
 [`burnett-madoc-corp/ai-plans`](https://github.com/burnett-madoc-corp/ai-plans)
