@@ -595,12 +595,54 @@ enum AgyProcessScanner {
     }
 }
 
-/// Recent CLI releases export their loopback credential to tool subprocesses.
-/// Read only descendants of the agy process that owns this listening port;
-/// keep the credential in memory and never put it in logs, arguments or files.
+/// Recent CLI releases write listener metadata under `~/.gemini/antigravity-cli/daemon/`
+/// and also export their loopback credential to tool subprocesses.
+/// Verify daemon metadata against the live `agy` listener PID and port (ignoring
+/// symlinks), and fall back to descendants of that listener; keep the credential
+/// in memory and never put it in logs, arguments or files.
 actor AgyLocalCredentials {
     static let shared = AgyLocalCredentials()
+    static var defaultDaemonDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/daemon")
+    }
     private var tokens: [Int: (pid: Int, token: String)] = [:]
+
+    static func daemonToken(pid: Int, port: Int, in daemonDir: URL = defaultDaemonDir) -> String? {
+        let fm = FileManager.default
+        let primary = daemonDir.appendingPathComponent("cli_\(port).json")
+        var candidates: [URL] = []
+        if fm.fileExists(atPath: primary.path) {
+            candidates.append(primary)
+        }
+        if let listed = try? fm.contentsOfDirectory(
+            at: daemonDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let extra = listed
+                .filter { $0.pathExtension == "json" && $0.lastPathComponent != primary.lastPathComponent }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            candidates.append(contentsOf: extra)
+        }
+        for url in candidates {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  let data = try? Data(contentsOf: url),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (json["pid"] as? NSNumber)?.intValue == pid
+            else { continue }
+            let httpPort = (json["httpPort"] as? NSNumber)?.intValue
+            let httpsPort = (json["httpsPort"] as? NSNumber)?.intValue
+            guard httpPort == port || httpsPort == port,
+                  let rawToken = json["csrfToken"] as? String
+            else { continue }
+            let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty { return token }
+        }
+        return nil
+    }
 
     static func exportedToken(_ output: String) -> String? {
         let prefix = "ANTIGRAVITY_CSRF_TOKEN="
@@ -644,12 +686,22 @@ actor AgyLocalCredentials {
         }
         if !invalidate, let cached = tokens[port], cached.pid == pid { return cached.token }
         tokens.removeValue(forKey: port)
-        guard let table = Self.output("/bin/ps", ["-axo", "pid=,ppid="]) else { return nil }
-        let children = Self.descendants(of: pid, processTable: table)
-        guard !children.isEmpty,
-              let environment = Self.output("/bin/ps", ["eww", "-p", children.map(String.init).joined(separator: ","),
-                                                         "-o", "command="]),
-              let token = Self.exportedToken(environment) else { return nil }
+        let resolved: String?
+        if let daemon = Self.daemonToken(pid: pid, port: port) {
+            resolved = daemon
+        } else if let table = Self.output("/bin/ps", ["-axo", "pid=,ppid="]) {
+            let children = Self.descendants(of: pid, processTable: table)
+            if !children.isEmpty,
+               let environment = Self.output("/bin/ps", ["eww", "-p", children.map(String.init).joined(separator: ","),
+                                                          "-o", "command="]) {
+                resolved = Self.exportedToken(environment)
+            } else {
+                resolved = nil
+            }
+        } else {
+            resolved = nil
+        }
+        guard let token = resolved else { return nil }
         if tokens.count >= 64 { tokens.removeAll() }
         tokens[port] = (pid, token)
         return token
@@ -1126,6 +1178,52 @@ enum PiAndAgySessionSelfTests {
             }
         precondition(refused, "loopback credentials must never follow redirects")
         session.invalidateAndCancel()
+
+        let fm = FileManager.default
+        let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("agy-daemon-\(UUID().uuidString)")
+        let daemonDir = tempRoot.appendingPathComponent("daemon")
+        let outsideFile = tempRoot.appendingPathComponent("outside.json")
+        try? fm.createDirectory(at: daemonDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        func writeJSON(_ url: URL, _ text: String) {
+            try? Data(text.utf8).write(to: url)
+        }
+
+        // Valid cli_<port>.json matching pid + httpPort
+        writeJSON(daemonDir.appendingPathComponent("cli_49471.json"),
+                  #"{"pid":1001,"httpPort":49471,"httpsPort":0,"csrfToken":"tok-http"}"#)
+        precondition(AgyLocalCredentials.daemonToken(pid: 1001, port: 49471, in: daemonDir) == "tok-http",
+                     "matching cli_<port>.json must return its csrfToken")
+
+        // Alternate filename matching pid + httpsPort
+        writeJSON(daemonDir.appendingPathComponent("server_49999.json"),
+                  #"{"pid":1002,"httpPort":0,"httpsPort":49999,"csrfToken":"tok-https"}"#)
+        precondition(AgyLocalCredentials.daemonToken(pid: 1002, port: 49999, in: daemonDir) == "tok-https",
+                     "alternate daemon json matching pid and httpsPort must return its csrfToken")
+
+        // Stale / mismatched PID
+        precondition(AgyLocalCredentials.daemonToken(pid: 9999, port: 49471, in: daemonDir) == nil,
+                     "daemon json with mismatched pid must be ignored")
+
+        // Mismatched port
+        precondition(AgyLocalCredentials.daemonToken(pid: 1001, port: 49472, in: daemonDir) == nil,
+                     "daemon json with mismatched httpPort/httpsPort must be ignored")
+
+        // Empty / whitespace csrfToken
+        writeJSON(daemonDir.appendingPathComponent("cli_49500.json"),
+                  #"{"pid":1003,"httpPort":49500,"httpsPort":0,"csrfToken":"   "}"#)
+        precondition(AgyLocalCredentials.daemonToken(pid: 1003, port: 49500, in: daemonDir) == nil,
+                     "blank csrfToken must be rejected")
+
+        // Symlink pointing to valid JSON outside daemonDir
+        writeJSON(outsideFile,
+                  #"{"pid":1004,"httpPort":49600,"httpsPort":0,"csrfToken":"tok-sym"}"#)
+        try? fm.createSymbolicLink(at: daemonDir.appendingPathComponent("cli_49600.json"),
+                                   withDestinationURL: outsideFile)
+        precondition(AgyLocalCredentials.daemonToken(pid: 1004, port: 49600, in: daemonDir) == nil,
+                     "symlinked daemon metadata must be ignored")
     }
 
     private static func testAgyTrajectoryCache() {
