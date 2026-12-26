@@ -208,6 +208,10 @@ enum CodexProcessScanner {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
         task.arguments = ["-axo", "pid=,lstart=,command="]
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "LC_ALL")
+        env["LC_TIME"] = "C"
+        task.environment = env
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice

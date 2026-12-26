@@ -96,6 +96,10 @@ enum ProcessScanner {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
         task.arguments = ["-axo", "pid=,state=,lstart=,comm="]
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "LC_ALL")
+        env["LC_TIME"] = "C"
+        task.environment = env
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
@@ -1077,6 +1081,10 @@ enum SessionSelfTests {
         precondition(parsed[2].comm == "Claude Helper (Renderer)",
                      "comm is the greedy final group — spaces and parens must survive")
         precondition(parsed[1].comm == "claude")
+
+        let live = ProcessScanner.run()
+        precondition(live.contains { $0.pid == getpid() },
+                     "ProcessScanner.run() must parse ps lstart under the host locale and find getpid()")
     }
 
     // MARK: liveness — kill(pid,0), start-time match, correction 1 (UTC vs local)

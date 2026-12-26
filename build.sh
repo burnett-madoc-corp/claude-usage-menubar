@@ -44,7 +44,14 @@ elif [ "$ARCHS" = "x86_64" ]; then
 else
   echo "Compiling (universal)…"
   swift build -c release --arch arm64 --arch x86_64
-  cp .build/apple/Products/Release/ClaudeUsage "$BIN"
+  if [ -f .build/apple/Products/Release/ClaudeUsage ]; then
+    cp .build/apple/Products/Release/ClaudeUsage "$BIN"
+  elif [ -f .build/out/Products/Release/ClaudeUsage ]; then
+    cp .build/out/Products/Release/ClaudeUsage "$BIN"
+  else
+    echo "error: universal ClaudeUsage binary not found under .build" >&2
+    exit 1
+  fi
 fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
