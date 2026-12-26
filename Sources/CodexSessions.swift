@@ -175,16 +175,34 @@ enum CodexProcessScanner {
         return result
     }
 
-    /// Checks whether the command executes a codex binary or wrapper rather than referencing a filename.
+    /// Non-session subcommands spawned by the Codex CLI daemon/tooling layer.
+    private static let excludedSubcommands: Set<String> = ["app-server", "mcp-server", "daemon"]
+
+    /// Checks whether the command executes an interactive codex binary or wrapper
+    /// rather than referencing a filename or running a background daemon/helper.
     static func isCodexCommand(_ command: String) -> Bool {
         let tokens = command.split(whereSeparator: \.isWhitespace)
-        guard let first = tokens.first, let last = tokens.last else { return false }
-        return isCodexExecutableToken(first) || isCodexExecutableToken(last)
+        guard let codexIdx = tokens.firstIndex(where: { isCodexExecutableToken($0) }) else {
+            return false
+        }
+        // Only match when codex is either the executable (first token) or the
+        // script argument of a node wrapper (last token).
+        if codexIdx != tokens.startIndex && codexIdx != tokens.index(before: tokens.endIndex) {
+            return false
+        }
+        let trailing = tokens[tokens.index(after: codexIdx)...]
+        if let firstArg = trailing.first, excludedSubcommands.contains(String(firstArg)) {
+            return false
+        }
+        if trailing.contains("--managed-daemon") || trailing.contains("pid-update-loop") {
+            return false
+        }
+        return true
     }
 
     private static func isCodexExecutableToken(_ token: Substring) -> Bool {
         let name = (String(token) as NSString).lastPathComponent
-        return name == "codex" || name.hasPrefix("codex-")
+        return name == "codex"
     }
 
     static func isRealBinary(_ command: String) -> Bool { command.contains("codex-darwin-arm64") }
@@ -248,8 +266,14 @@ enum CodexMatcher {
     }
 
     static func match(processes: [CodexProcess], threads: [CodexThread]) -> [Match] {
-        var results: [Match] = []
-        for proc in CodexProcessScanner.dedupe(processes) {
+        let deduped = CodexProcessScanner.dedupe(processes)
+        // First pass: resolve exact/ambiguous matches within tolerance and record
+        // claimed thread IDs so fallback matching never duplicates a live session.
+        var provisional: [Match?] = Array(repeating: nil, count: deduped.count)
+        var ambiguousMatches: [Int: [Match]] = [:]
+        var claimedThreadIds: Set<String> = []
+
+        for (idx, proc) in deduped.enumerated() {
             let sameCwd = threads.filter { !$0.archived && $0.cwd == proc.cwd }
             let withinTolerance = sameCwd.filter { thread in
                 guard let ms = thread.createdAtMs else { return false }
@@ -258,17 +282,38 @@ enum CodexMatcher {
             }
 
             if withinTolerance.count == 1 {
-                results.append(Match(process: proc, thread: withinTolerance[0]))
+                provisional[idx] = Match(process: proc, thread: withinTolerance[0])
+                claimedThreadIds.insert(withinTolerance[0].id)
             } else if withinTolerance.count > 1 {
                 // Prefer larger updated_at_ms while marking each candidate ambiguous.
                 let sorted = withinTolerance.sorted { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }
+                ambiguousMatches[idx] = sorted.map { Match(process: proc, thread: $0, ambiguous: true) }
                 for thread in sorted {
-                    results.append(Match(process: proc, thread: thread, ambiguous: true))
+                    claimedThreadIds.insert(thread.id)
                 }
-            } else if let newest = sameCwd.sorted(by: { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }).first {
+            }
+        }
+
+        // Second pass: emit matches in original order, assigning unclaimed threads
+        // only to fallback processes so an exact-match session is never duplicated.
+        var results: [Match] = []
+        for (idx, proc) in deduped.enumerated() {
+            if let exact = provisional[idx] {
+                results.append(exact)
+                continue
+            }
+            if let amb = ambiguousMatches[idx] {
+                results.append(contentsOf: amb)
+                continue
+            }
+            let unclaimedSameCwd = threads.filter {
+                !$0.archived && $0.cwd == proc.cwd && !claimedThreadIds.contains($0.id)
+            }
+            if let newest = unclaimedSameCwd.sorted(by: { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }).first {
+                claimedThreadIds.insert(newest.id)
                 results.append(Match(process: proc, thread: newest, viaFallback: true))
             } else {
-                // Thread row is absent until first user turn completes.
+                // Thread row is absent until first user turn completes (or all cwd threads are claimed).
                 results.append(Match(process: proc, thread: nil))
             }
         }
@@ -539,6 +584,8 @@ enum CodexSessionSelfTests {
         testMatchOutOfToleranceFallback()
         testMatchAmbiguousTieBreak()
         testMatchPendingNoThreadsRow()
+        testExcludesDaemonAndHelperCommands()
+        testFallbackDoesNotStealClaimedThread()
         testCompactTokenFormatter()
         testIncrementalRolloutRead()
         testLiveSessionsEndToEndPending()
@@ -832,6 +879,48 @@ enum CodexSessionSelfTests {
         let archived = thread(id: "arch", cwd: "/Users/dev/fresh-project", createdAt: proc.startedLocal, archived: true)
         let matchesArchived = CodexMatcher.match(processes: [proc], threads: [archived])
         precondition(matchesArchived[0].thread == nil, "an archived thread must not be matched")
+    }
+
+    private static func testExcludesDaemonAndHelperCommands() {
+        let daemon = "/Users/alex/.codex/packages/app-server-daemon/releases/0.180.0-aarch64-apple-darwin/bin/codex app-server --listen unix:// --analytics-default-enabled --managed-daemon"
+        let pidLoop = "/Users/alex/.codex/packages/app-server-daemon/releases/0.180.0-aarch64-apple-darwin/bin/codex app-server daemon pid-update-loop"
+        let helper = "/Users/alex/.codex/packages/app-server-daemon/releases/0.180.0-aarch64-apple-darwin/bin/codex-code-mode-host --listen grpc+stdio://"
+        let mcp = "/opt/homebrew/bin/codex mcp-server"
+        let interactive = "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex --yolo"
+        let nodeWrapper = "/opt/homebrew/Cellar/node/23/bin/node /opt/homebrew/bin/codex"
+        let execRun = "/opt/homebrew/bin/codex exec --sandbox read-only -"
+
+        precondition(!CodexProcessScanner.isCodexCommand(daemon), "managed app-server daemon must be excluded")
+        precondition(!CodexProcessScanner.isCodexCommand(pidLoop), "daemon pid-update-loop must be excluded")
+        precondition(!CodexProcessScanner.isCodexCommand(helper), "codex-code-mode-host helper must be excluded")
+        precondition(!CodexProcessScanner.isCodexCommand(mcp), "codex mcp-server must be excluded")
+        precondition(CodexProcessScanner.isCodexCommand(interactive), "interactive codex --yolo must match")
+        precondition(CodexProcessScanner.isCodexCommand(nodeWrapper), "node-wrapped codex must match")
+        precondition(CodexProcessScanner.isCodexCommand(execRun), "codex exec run must match")
+    }
+
+    private static func testFallbackDoesNotStealClaimedThread() {
+        let t0 = Date()
+        let exactProc = CodexProcess(pid: 10, startedLocal: t0, cwd: "/Users/dev/proj", isRealBinary: true)
+        let extraProc = CodexProcess(pid: 11, startedLocal: t0.addingTimeInterval(-30), cwd: "/Users/dev/proj", isRealBinary: true)
+        let claimed = thread(id: "claimed", cwd: "/Users/dev/proj", createdAt: t0.addingTimeInterval(1), updatedAt: t0.addingTimeInterval(10))
+
+        // Put extraProc first to verify two-pass matching prevents fallback from stealing claimed.
+        let matches = CodexMatcher.match(processes: [extraProc, exactProc], threads: [claimed])
+        precondition(matches.count == 2)
+        let extraMatch = matches.first { $0.process.pid == 11 }!
+        let exactMatch = matches.first { $0.process.pid == 10 }!
+        precondition(exactMatch.thread?.id == "claimed" && !exactMatch.viaFallback,
+                     "exact-match process must keep its thread")
+        precondition(extraMatch.thread == nil,
+                     "fallback process must not reuse a thread already claimed by an exact match")
+
+        // When a second unclaimed thread exists for the same cwd, fallback picks that one instead.
+        let unclaimed = thread(id: "unclaimed", cwd: "/Users/dev/proj", createdAt: t0.addingTimeInterval(-3600), updatedAt: t0.addingTimeInterval(5))
+        let matches2 = CodexMatcher.match(processes: [extraProc, exactProc], threads: [claimed, unclaimed])
+        precondition(matches2.first { $0.process.pid == 10 }?.thread?.id == "claimed")
+        precondition(matches2.first { $0.process.pid == 11 }?.thread?.id == "unclaimed")
+        precondition(matches2.first { $0.process.pid == 11 }?.viaFallback == true)
     }
 
     // MARK: compact token formatter
