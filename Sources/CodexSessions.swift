@@ -107,6 +107,7 @@ struct CodexProcess: Sendable, Equatable {
     var startedLocal: Date
     var cwd: String
     var isRealBinary: Bool
+    var openRolloutPaths: [String] = []
 }
 
 struct RawProcCandidate: Sendable, Equatable {
@@ -207,21 +208,72 @@ enum CodexProcessScanner {
 
     static func isRealBinary(_ command: String) -> Bool { command.contains("codex-darwin-arm64") }
 
-    /// Deduplicates parent wrapper and child binary processes sharing start time and cwd.
-    static func dedupe(_ processes: [CodexProcess]) -> [CodexProcess] {
-        var seen: [String: CodexProcess] = [:]
-        for p in processes {
-            let key = "\(p.cwd)|\(p.startedLocal.timeIntervalSince1970)"
-            if let existing = seen[key] {
-                if p.isRealBinary && !existing.isRealBinary { seen[key] = p }
-            } else {
-                seen[key] = p
+    /// Parses `lsof -nP -p <pids> -Fn` output into open rollout JSONL paths per PID.
+    static func parseOpenRollouts(lsofOutput: String) -> [pid_t: [String]] {
+        var result: [pid_t: [String]] = [:]
+        var currentPid: pid_t?
+        for line in lsofOutput.split(separator: "\n", omittingEmptySubsequences: true) {
+            if line.hasPrefix("p"), let pid = pid_t(line.dropFirst()) {
+                currentPid = pid
+            } else if line.hasPrefix("n"), let pid = currentPid {
+                let path = String(line.dropFirst())
+                if path.contains("/.codex/sessions/") && path.hasSuffix(".jsonl") {
+                    var paths = result[pid] ?? []
+                    if !paths.contains(path) {
+                        paths.append(path)
+                        result[pid] = paths
+                    }
+                }
             }
         }
-        return Array(seen.values)
+        return result
     }
 
-    /// Scans running processes for codex candidates and resolves their working directories.
+    static func openRolloutPaths(pids: [pid_t]) -> [pid_t: [String]] {
+        guard !pids.isEmpty else { return [:] }
+        let arg = pids.map(String.init).joined(separator: ",")
+        guard case let .success(data) = BoundedProcess.run(
+            executable: "/usr/sbin/lsof", arguments: ["-nP", "-p", arg, "-Fn"], timeout: 5
+        ) else { return [:] }
+        return parseOpenRollouts(lsofOutput: String(decoding: data, as: UTF8.self))
+    }
+
+    /// Deduplicates node wrapper processes against their spawned real binary while
+    /// preserving distinct parallel real binaries launched in the same second and cwd.
+    static func dedupe(_ processes: [CodexProcess]) -> [CodexProcess] {
+        var realByPid: [pid_t: CodexProcess] = [:]
+        var realOrder: [pid_t] = []
+        var wrappers: [CodexProcess] = []
+        for p in processes {
+            if p.isRealBinary {
+                if realByPid[p.pid] == nil {
+                    realOrder.append(p.pid)
+                }
+                realByPid[p.pid] = p
+            } else {
+                wrappers.append(p)
+            }
+        }
+        let reals = realOrder.compactMap { realByPid[$0] }
+
+        var seenWrappers: [String: CodexProcess] = [:]
+        var wrapperOrder: [String] = []
+        for w in wrappers {
+            let shadowedByReal = reals.contains { r in
+                r.cwd == w.cwd && abs(r.startedLocal.timeIntervalSince(w.startedLocal)) <= 1.0
+            }
+            if shadowedByReal { continue }
+            let key = "\(w.cwd)|\(w.startedLocal.timeIntervalSince1970)"
+            if seenWrappers[key] == nil {
+                wrapperOrder.append(key)
+                seenWrappers[key] = w
+            }
+        }
+        return reals + wrapperOrder.compactMap { seenWrappers[$0] }
+    }
+
+    /// Scans running processes for codex candidates and resolves their working directories
+    /// and open rollout file descriptors.
     static func run() -> [CodexProcess] {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -244,7 +296,13 @@ enum CodexProcessScanner {
             guard let cwd = CwdLookup.cwd(pid: c.pid) else { return nil }
             return CodexProcess(pid: c.pid, startedLocal: c.startedLocal, cwd: cwd, isRealBinary: isRealBinary(c.command))
         }
-        return dedupe(withCwd)
+        let deduped = dedupe(withCwd)
+        let rollouts = openRolloutPaths(pids: deduped.map(\.pid))
+        return deduped.map { proc in
+            var copy = proc
+            copy.openRolloutPaths = rollouts[proc.pid] ?? []
+            return copy
+        }
     }
 }
 
@@ -267,57 +325,86 @@ enum CodexMatcher {
 
     static func match(processes: [CodexProcess], threads: [CodexThread]) -> [Match] {
         let deduped = CodexProcessScanner.dedupe(processes)
-        // First pass: resolve exact/ambiguous matches within tolerance and record
-        // claimed thread IDs so fallback matching never duplicates a live session.
-        var provisional: [Match?] = Array(repeating: nil, count: deduped.count)
-        var ambiguousMatches: [Int: [Match]] = [:]
+        var assigned: [Match?] = Array(repeating: nil, count: deduped.count)
         var claimedThreadIds: Set<String> = []
 
-        for (idx, proc) in deduped.enumerated() {
-            let sameCwd = threads.filter { !$0.archived && $0.cwd == proc.cwd }
-            let withinTolerance = sameCwd.filter { thread in
-                guard let ms = thread.createdAtMs else { return false }
+        // Pass 0: deterministic open rollout FD match (handles rotated `/new` threads).
+        for (idx, proc) in deduped.enumerated() where !proc.openRolloutPaths.isEmpty {
+            let openSet = Set(proc.openRolloutPaths)
+            let fdMatches = threads.filter {
+                !$0.archived && openSet.contains($0.rolloutPath) && !claimedThreadIds.contains($0.id)
+            }.sorted { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }
+            if let best = fdMatches.first {
+                claimedThreadIds.insert(best.id)
+                assigned[idx] = Match(process: proc, thread: best)
+            } else if let openPath = proc.openRolloutPaths.last {
+                let synthetic = CodexThread(
+                    id: openPath,
+                    rolloutPath: openPath,
+                    cwd: proc.cwd,
+                    model: nil,
+                    createdAtMs: nil,
+                    updatedAtMs: nil,
+                    archived: false,
+                    hasUserEvent: false,
+                    tokensUsed: nil,
+                    agentNickname: nil
+                )
+                assigned[idx] = Match(process: proc, thread: synthetic)
+            }
+        }
+
+        // Pass 1: timestamp ±5s match for remaining unassigned processes, strictly 1:1.
+        let unassignedByStart = deduped.indices.filter { assigned[$0] == nil }.sorted {
+            let lhs = deduped[$0]
+            let rhs = deduped[$1]
+            if lhs.startedLocal != rhs.startedLocal { return lhs.startedLocal < rhs.startedLocal }
+            return lhs.pid < rhs.pid
+        }
+        for idx in unassignedByStart {
+            let proc = deduped[idx]
+            let withinTolerance = threads.filter { thread in
+                guard !thread.archived,
+                      thread.cwd == proc.cwd,
+                      !claimedThreadIds.contains(thread.id),
+                      let ms = thread.createdAtMs
+                else { return false }
                 let created = Date(timeIntervalSince1970: Double(ms) / 1000)
                 return abs(created.timeIntervalSince(proc.startedLocal)) <= tolerance
             }
 
             if withinTolerance.count == 1 {
-                provisional[idx] = Match(process: proc, thread: withinTolerance[0])
                 claimedThreadIds.insert(withinTolerance[0].id)
+                assigned[idx] = Match(process: proc, thread: withinTolerance[0])
             } else if withinTolerance.count > 1 {
-                // Prefer larger updated_at_ms while marking each candidate ambiguous.
-                let sorted = withinTolerance.sorted { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }
-                ambiguousMatches[idx] = sorted.map { Match(process: proc, thread: $0, ambiguous: true) }
-                for thread in sorted {
-                    claimedThreadIds.insert(thread.id)
-                }
+                let best = withinTolerance.sorted { lhs, rhs in
+                    let lUpd = lhs.updatedAtMs ?? 0
+                    let rUpd = rhs.updatedAtMs ?? 0
+                    if lUpd != rUpd { return lUpd > rUpd }
+                    let lDelta = lhs.createdAtMs.map { abs(Date(timeIntervalSince1970: Double($0) / 1000).timeIntervalSince(proc.startedLocal)) } ?? .infinity
+                    let rDelta = rhs.createdAtMs.map { abs(Date(timeIntervalSince1970: Double($0) / 1000).timeIntervalSince(proc.startedLocal)) } ?? .infinity
+                    return lDelta < rDelta
+                }[0]
+                claimedThreadIds.insert(best.id)
+                assigned[idx] = Match(process: proc, thread: best, ambiguous: true)
             }
         }
 
-        // Second pass: emit matches in original order, assigning unclaimed threads
-        // only to fallback processes so an exact-match session is never duplicated.
-        var results: [Match] = []
-        for (idx, proc) in deduped.enumerated() {
-            if let exact = provisional[idx] {
-                results.append(exact)
-                continue
-            }
-            if let amb = ambiguousMatches[idx] {
-                results.append(contentsOf: amb)
-                continue
-            }
+        // Pass 2: unclaimed cwd fallback for remaining unassigned processes.
+        for idx in unassignedByStart where assigned[idx] == nil {
+            let proc = deduped[idx]
             let unclaimedSameCwd = threads.filter {
                 !$0.archived && $0.cwd == proc.cwd && !claimedThreadIds.contains($0.id)
             }
             if let newest = unclaimedSameCwd.sorted(by: { ($0.updatedAtMs ?? 0) > ($1.updatedAtMs ?? 0) }).first {
                 claimedThreadIds.insert(newest.id)
-                results.append(Match(process: proc, thread: newest, viaFallback: true))
+                assigned[idx] = Match(process: proc, thread: newest, viaFallback: true)
             } else {
-                // Thread row is absent until first user turn completes (or all cwd threads are claimed).
-                results.append(Match(process: proc, thread: nil))
+                assigned[idx] = Match(process: proc, thread: nil)
             }
         }
-        return results
+
+        return assigned.compactMap { $0 }
     }
 }
 
@@ -580,6 +667,9 @@ enum CodexSessionSelfTests {
         testProcessScannerParsing()
         testCwdLookupParsing()
         testDedupeNodeWrapperVsRealBinary()
+        testDedupePreservesParallelRealBinaries()
+        testParseOpenRolloutsAndExactFDMatch()
+        testParallelBurstNoCartesianExplosion()
         testMatchWithinTolerance()
         testMatchOutOfToleranceFallback()
         testMatchAmbiguousTieBreak()
@@ -861,9 +951,66 @@ enum CodexSessionSelfTests {
         let a = thread(id: "a", cwd: "/Users/dev", createdAt: started.addingTimeInterval(1), updatedAt: started.addingTimeInterval(100))
         let b = thread(id: "b", cwd: "/Users/dev", createdAt: started.addingTimeInterval(-1), updatedAt: started.addingTimeInterval(50))
         let matches = CodexMatcher.match(processes: [proc], threads: [a, b])
-        precondition(matches.count == 2, "both ambiguous candidates must be rendered, not silently collapsed to one")
-        precondition(matches.allSatisfy(\.ambiguous), "both must be flagged ambiguous, not just one")
-        precondition(matches[0].thread?.id == "a", "the larger updated_at_ms must be preferred/ordered first")
+        precondition(matches.count == 1, "one live PID must emit exactly one row even when multiple threads are within tolerance")
+        precondition(matches[0].ambiguous, "multiple within-tolerance candidates must flag the chosen match ambiguous")
+        precondition(matches[0].thread?.id == "a", "the larger updated_at_ms must be preferred")
+    }
+
+    private static func testDedupePreservesParallelRealBinaries() {
+        let started = Date()
+        let realA = CodexProcess(pid: 93514, startedLocal: started, cwd: "/Users/dev", isRealBinary: true)
+        let realB = CodexProcess(pid: 93538, startedLocal: started, cwd: "/Users/dev", isRealBinary: true)
+        let wrapperSame = CodexProcess(pid: 93513, startedLocal: started, cwd: "/Users/dev", isRealBinary: false)
+        let wrapper1s = CodexProcess(pid: 93537, startedLocal: started.addingTimeInterval(-1), cwd: "/Users/dev", isRealBinary: false)
+        let deduped = CodexProcessScanner.dedupe([wrapperSame, realA, wrapper1s, realB])
+        let pids = Set(deduped.map(\.pid))
+        precondition(deduped.count == 2, "two distinct real binaries started in the same second must both survive")
+        precondition(pids == [93514, 93538], "wrappers shadowed by a real binary within 1s must be dropped")
+    }
+
+    private static func testParseOpenRolloutsAndExactFDMatch() {
+        let lsof = """
+        p29106
+        fcwd
+        n/Users/alex/Documents/mods/homeworld_2/the_expanse
+        p93514
+        f25
+        n/Users/alex/.codex/sessions/2026/12/27/rollout-2026-12-27T10-20-56-rotated.jsonl
+        f26
+        n/Users/alex/.codex/logs_2.sqlite-shm
+        """
+        let parsed = CodexProcessScanner.parseOpenRollouts(lsofOutput: lsof)
+        precondition(parsed[29106] == nil)
+        precondition(parsed[93514] == ["/Users/alex/.codex/sessions/2026/12/27/rollout-2026-12-27T10-20-56-rotated.jsonl"])
+
+        let started = Date(timeIntervalSince1970: 1_798_313_900)
+        let rotatedPath = "/Users/alex/.codex/sessions/2026/12/27/rollout-2026-12-27T10-20-56-rotated.jsonl"
+        let proc = CodexProcess(pid: 93514, startedLocal: started, cwd: "/Users/dev", isRealBinary: true,
+                                openRolloutPaths: [rotatedPath])
+        // Thread created hours after process start (rotated via /new).
+        let rotated = CodexThread(id: "rotated", rolloutPath: rotatedPath, cwd: "/Users/dev", model: "gpt-6.3-astra",
+                                  createdAtMs: Int64((started.timeIntervalSince1970 + 18_000) * 1000),
+                                  updatedAtMs: Int64((started.timeIntervalSince1970 + 19_000) * 1000),
+                                  archived: false, hasUserEvent: true, tokensUsed: 10_000, agentNickname: nil)
+        let emptyStartup = thread(id: "empty", cwd: "/Users/dev", createdAt: started.addingTimeInterval(1))
+        let matches = CodexMatcher.match(processes: [proc], threads: [emptyStartup, rotated])
+        precondition(matches.count == 1)
+        precondition(matches[0].thread?.id == "rotated", "open rollout FD must beat timestamp heuristic for rotated threads")
+        precondition(!matches[0].ambiguous && !matches[0].viaFallback)
+    }
+
+    private static func testParallelBurstNoCartesianExplosion() {
+        let t0 = Date()
+        let p1 = CodexProcess(pid: 1, startedLocal: t0, cwd: "/Users/dev", isRealBinary: true)
+        let p2 = CodexProcess(pid: 2, startedLocal: t0.addingTimeInterval(1), cwd: "/Users/dev", isRealBinary: true)
+        let p3 = CodexProcess(pid: 3, startedLocal: t0.addingTimeInterval(2), cwd: "/Users/dev", isRealBinary: true)
+        let th1 = thread(id: "t1", cwd: "/Users/dev", createdAt: t0.addingTimeInterval(1), updatedAt: t0.addingTimeInterval(30))
+        let th2 = thread(id: "t2", cwd: "/Users/dev", createdAt: t0.addingTimeInterval(1), updatedAt: t0.addingTimeInterval(20))
+        let th3 = thread(id: "t3", cwd: "/Users/dev", createdAt: t0.addingTimeInterval(2), updatedAt: t0.addingTimeInterval(10))
+        let matches = CodexMatcher.match(processes: [p1, p2, p3], threads: [th1, th2, th3])
+        precondition(matches.count == 3, "3 parallel PIDs must yield exactly 3 rows, never a Cartesian product")
+        precondition(Set(matches.map(\.process.pid)) == [1, 2, 3])
+        precondition(Set(matches.compactMap { $0.thread?.id }).count == 3, "each PID must claim a distinct thread")
     }
 
     private static func testMatchPendingNoThreadsRow() {
